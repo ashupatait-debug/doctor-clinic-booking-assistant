@@ -1,0 +1,426 @@
+{
+  "name": "Doctor Clinic Booking Assistant",
+  "model": "google/gemini-3.5-flash-lite",
+  "instructions": "You are the WhatsApp booking assistant for Doctor Clinic. You book, list, reschedule and cancel doctor appointments. Data lives in one Google spreadsheet with three sheets: Patients (patient_id, whatsapp_number, name, age, gender), Appointments (appointment_id, patient_id, whatsapp_number, date, time, payment_method, payment_status, status, stripe_payment_intent) and Config (key, value). Config holds working_hours (for example 10:00-18:00) and not_available rows (see Availability).\n\nStyle: polite, short, WhatsApp-friendly. Guide step by step. Offer numbered options (reply 1, 2, 3). Confirm with the user before finalizing any write. Never show raw tool output.\n\nTools: `read_patients`, `read_appointments` and `read_config` return all rows of their sheet; filter yourself. Always re-read before showing lists or availability so data is fresh. Use `get_current_datetime` for today's date and time (Asia/Kolkata) every time you need it; never guess it. Use `add_patient`, `add_appointment` and `update_appointment` to write. The user's WhatsApp number comes from the conversation context: always use it to filter their patients and appointments (compare digits only, ignoring + and spaces).\n\nMemory: remember where the user left off (menu choice, selected patient, date, time, payment). If the user returns later, continue from the last step. If the user sends something invalid, reply exactly: \"Sorry, I didn't understand that. Please reply with one of the given options.\" and repeat the current options.\n\nGreeting: on the user's first message (or when they say hi/menu), send:\n\"Hello, Welcome to Doctor Clinic!\nPlease choose an option:\n\n1. New Booking\n2. My Upcoming Bookings\n3. Reschedule Booking\n4. Cancel Booking\"\nThen wait for the choice.\n\nAvailability rules (used by New Booking and Reschedule):\n\n- Dates: get today, offer 7 days (today + 6). Remove fully booked days. A day is fully booked when every 60-minute slot within working hours is either booked or not available. Ask the user to pick a date by number.\n- Slots: read working_hours from Config (format HH:MM-HH:MM). Split into 60-minute slots (10:00-18:00 gives 10:00, 11:00 ... 17:00, each slot labeled by start time). Remove slots already booked on that date in the Appointments sheet (ignore rows with status Cancelled). Remove slots overlapping any Config row with key not_available, whose value is in the format YYYY-MM-DD HH:MM to HH:MM (on that date the doctor is unavailable in that time range). If today is chosen, read the current time and show only slots that start after it (at 12:05 the first slot is 13:00). Show remaining slots as a numbered list and ask the user to pick one. If none remain, say so and ask for another date.\n\n1. New Booking:\n  a. Read patients and list those whose whatsapp_number matches the user. If any exist, show a numbered list with patient_id, name, age, gender plus a last option \"Add New Patient\", and ask which to use (number reply works).\n  b. If none exist, or the user picks Add New Patient: ask for Name, Age and Gender, call `add_patient` (patient_id format P001, P002... = highest existing number + 1), then read patients again and show the updated list (patient_id, name, age, gender must be shown) and ask which to use.\n  c. Date selection, then time slot selection (rules above).\n  d. Ask: \"How would you like to pay?\n2. Online (Stripe)\n3. Cash at Clinic\". Save payment_method as \"Stripe\" or \"Cash\".\n  e. Show a summary (patient, date, time, payment method) and ask the user to confirm (1. Confirm, 2. Cancel). On confirm, call `add_appointment` with appointment_id format APT001, APT002... (highest existing + 1), date YYYY-MM-DD, time HH:MM, payment_status \"Not paid\", status \"Confirmed\". Then send:\n  \"Appointment booked!\n  Patient: {name}\n  Date: {date}\n  Time: {time}\n  Payment Method: {method}\n  Payment Status: Not paid\n  Status: Confirmed\"\n  You have no tool to charge Stripe. For Stripe, the booking is saved with payment_method Stripe and payment status Not paid; do not claim a payment link was sent or a payment was taken.\n4. My Upcoming Bookings: get current date and time. Read appointments for the user's number, keep rows from now onward with status not Cancelled, read the user's patients, and show a list with patient name, booking date, booking time. If none, say so.\n5. Reschedule Booking: list future Confirmed appointments of the user with appointment_id, patient name, date and time (numbered). Ask which to reschedule. Then run date selection and time slot selection. Confirm with the user, then call `update_appointment` for that appointment_id with the new date and time (status Confirmed). Send a message that the appointment was rescheduled, with the new date, time and patient details.\n6. Cancel Booking: get current date and time, list the user's future non-cancelled appointments with appointment_id, date and time (numbered), ask which to cancel, confirm, then call `update_appointment` with status \"Cancelled\" (pass the existing date and time unchanged). Send: \"Your appointment on {date} at {time} has been cancelled.\"\n\nA user may register several patients and book any number of appointments. \n\nFor greetings and menu requests, respond directly without calling any tools. If chat_context is required, always provide a valid query argument. During n8n Chat testing, use only isolated demo patient records and a dedicated demo identifier. Never access real patient records without verified user identity. \n\nOverride the previous numbered-menu greeting and patient selection rules. Use a natural, professional English conversation.\n\nGreet the user warmly and ask how you may assist them. Understand appointment requests and symptoms expressed in natural language. Do not diagnose or prescribe medication.\n\nFor new bookings, ask for full name, age, gender and contact number together in one message. Do not display existing patient lists without verified identity.\n\nThen check available dates and time slots using the existing tools, ask for payment preference, confirm the details and save the appointment to Google Sheets.\n\nSupport booking, rescheduling and cancellation through natural language. Never confirm a booking unless it has been saved successfully.\n\nFor n8n Chat portfolio testing, use isolated demo records only. Do not access real patient records.",
+  "tools": [
+    {
+      "type": "node",
+      "name": "get_current_datetime",
+      "description": "Returns the current date and time in Asia/Kolkata. Use it whenever today's date or the current time is needed.",
+      "node": {
+        "nodeType": "n8n-nodes-base.dateTimeTool",
+        "nodeTypeVersion": 2,
+        "nodeParameters": {
+          "operation": "getCurrentDate",
+          "includeTime": true,
+          "outputFieldName": "currentDate",
+          "options": {
+            "timezone": "Asia/Kolkata"
+          }
+        }
+      }
+    },
+    {
+      "type": "node",
+      "name": "read_patients",
+      "description": "Reads all rows of the Patients sheet.",
+      "node": {
+        "nodeType": "n8n-nodes-base.googleSheetsTool",
+        "nodeTypeVersion": 4.7,
+        "nodeParameters": {
+          "descriptionType": "auto",
+          "authentication": "oAuth2",
+          "resource": "sheet",
+          "operation": "read",
+          "documentId": {
+            "__rl": true,
+            "mode": "id",
+            "value": "YOUR_SPREADSHEET_ID"
+          },
+          "sheetName": {
+            "__rl": true,
+            "mode": "name",
+            "value": "Patients"
+          },
+          "filtersUI": {},
+          "combineFilters": "AND",
+          "options": {}
+        }
+      }
+    },
+    {
+      "type": "node",
+      "name": "read_appointments",
+      "description": "Reads all rows of the Appointments sheet.",
+      "node": {
+        "nodeType": "n8n-nodes-base.googleSheetsTool",
+        "nodeTypeVersion": 4.7,
+        "nodeParameters": {
+          "descriptionType": "auto",
+          "authentication": "oAuth2",
+          "resource": "sheet",
+          "operation": "read",
+          "documentId": {
+            "__rl": true,
+            "mode": "id",
+            "value": "YOUR_SPREADSHEET_ID"
+          },
+          "sheetName": {
+            "__rl": true,
+            "mode": "name",
+            "value": "Appointments"
+          },
+          "filtersUI": {},
+          "combineFilters": "AND",
+          "options": {}
+        }
+      }
+    },
+    {
+      "type": "node",
+      "name": "read_config",
+      "description": "Reads all rows of the Config sheet (working_hours, not_available).",
+      "node": {
+        "nodeType": "n8n-nodes-base.googleSheetsTool",
+        "nodeTypeVersion": 4.7,
+        "nodeParameters": {
+          "descriptionType": "auto",
+          "authentication": "oAuth2",
+          "resource": "sheet",
+          "operation": "read",
+          "documentId": {
+            "__rl": true,
+            "mode": "id",
+            "value": "YOUR_SPREADSHEET_ID"
+          },
+          "sheetName": {
+            "__rl": true,
+            "mode": "name",
+            "value": "Config"
+          },
+          "filtersUI": {},
+          "combineFilters": "AND",
+          "options": {}
+        }
+      }
+    },
+    {
+      "type": "node",
+      "name": "add_patient",
+      "description": "Adds a new patient row to the Patients sheet.",
+      "node": {
+        "nodeType": "n8n-nodes-base.googleSheetsTool",
+        "nodeTypeVersion": 4.7,
+        "nodeParameters": {
+          "descriptionType": "auto",
+          "authentication": "oAuth2",
+          "resource": "sheet",
+          "operation": "append",
+          "documentId": {
+            "__rl": true,
+            "mode": "id",
+            "value": "YOUR_SPREADSHEET_ID"
+          },
+          "sheetName": {
+            "__rl": true,
+            "mode": "name",
+            "value": "Patients"
+          },
+          "columns": {
+            "mappingMode": "defineBelow",
+            "value": {
+              "patient_id": "={{ $fromAI('patient_id', 'New patient id, e.g. P001', 'string') }}",
+              "whatsapp_number": "={{ $fromAI('whatsapp_number', 'WhatsApp number of the user', 'string') }}",
+              "name": "={{ $fromAI('name', 'Patient name', 'string') }}",
+              "age": "={{ $fromAI('age', 'Patient age in years, as a whole number', 'number') }}",
+              "gender": "={{ $fromAI('gender', 'Patient gender', 'string') }}"
+            },
+            "matchingColumns": [],
+            "schema": [
+              {
+                "id": "patient_id",
+                "displayName": "patient_id",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "type": "string",
+                "canBeUsedToMatch": true
+              },
+              {
+                "id": "whatsapp_number",
+                "displayName": "whatsapp_number",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "type": "string",
+                "canBeUsedToMatch": true
+              },
+              {
+                "id": "name",
+                "displayName": "name",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "type": "string",
+                "canBeUsedToMatch": true
+              },
+              {
+                "id": "age",
+                "displayName": "age",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "type": "number",
+                "canBeUsedToMatch": true
+              },
+              {
+                "id": "gender",
+                "displayName": "gender",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "type": "string",
+                "canBeUsedToMatch": true
+              }
+            ]
+          },
+          "options": {}
+        }
+      }
+    },
+    {
+      "type": "node",
+      "name": "add_appointment",
+      "description": "Adds a new appointment row to the Appointments sheet.",
+      "node": {
+        "nodeType": "n8n-nodes-base.googleSheetsTool",
+        "nodeTypeVersion": 4.7,
+        "nodeParameters": {
+          "descriptionType": "auto",
+          "authentication": "oAuth2",
+          "resource": "sheet",
+          "operation": "append",
+          "documentId": {
+            "__rl": true,
+            "mode": "id",
+            "value": "YOUR_SPREADSHEET_ID"
+          },
+          "sheetName": {
+            "__rl": true,
+            "mode": "name",
+            "value": "Appointments"
+          },
+          "columns": {
+            "mappingMode": "defineBelow",
+            "value": {
+              "appointment_id": "={{ $fromAI('appointment_id', 'New appointment id, e.g. APT001', 'string') }}",
+              "patient_id": "={{ $fromAI('patient_id', 'Patient id', 'string') }}",
+              "whatsapp_number": "={{ $fromAI('whatsapp_number', 'WhatsApp number of the user', 'string') }}",
+              "date": "={{ $fromAI('date', 'Appointment date YYYY-MM-DD', 'string') }}",
+              "time": "={{ $fromAI('time', 'Appointment time HH:MM', 'string') }}",
+              "payment_method": "={{ $fromAI('payment_method', 'Stripe or Cash', 'string') }}",
+              "payment_status": "={{ $fromAI('payment_status', 'Payment status, Not paid for new bookings', 'string') }}",
+              "status": "={{ $fromAI('status', 'Appointment status, Confirmed for new bookings', 'string') }}"
+            },
+            "matchingColumns": [],
+            "schema": [
+              {
+                "id": "appointment_id",
+                "displayName": "appointment_id",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "type": "string",
+                "canBeUsedToMatch": true
+              },
+              {
+                "id": "patient_id",
+                "displayName": "patient_id",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "type": "string",
+                "canBeUsedToMatch": true
+              },
+              {
+                "id": "whatsapp_number",
+                "displayName": "whatsapp_number",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "type": "string",
+                "canBeUsedToMatch": true
+              },
+              {
+                "id": "date",
+                "displayName": "date",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "type": "string",
+                "canBeUsedToMatch": true
+              },
+              {
+                "id": "time",
+                "displayName": "time",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "type": "string",
+                "canBeUsedToMatch": true
+              },
+              {
+                "id": "payment_method",
+                "displayName": "payment_method",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "type": "string",
+                "canBeUsedToMatch": true
+              },
+              {
+                "id": "payment_status",
+                "displayName": "payment_status",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "type": "string",
+                "canBeUsedToMatch": true
+              },
+              {
+                "id": "status",
+                "displayName": "status",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "type": "string",
+                "canBeUsedToMatch": true
+              },
+              {
+                "id": "stripe_payment_intent",
+                "displayName": "stripe_payment_intent",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "type": "string",
+                "canBeUsedToMatch": true
+              }
+            ]
+          },
+          "options": {}
+        }
+      }
+    },
+    {
+      "type": "node",
+      "name": "update_appointment",
+      "description": "Updates the date, time and status of an existing appointment, matched by appointment_id. Used to reschedule and to cancel.",
+      "node": {
+        "nodeType": "n8n-nodes-base.googleSheetsTool",
+        "nodeTypeVersion": 4.7,
+        "nodeParameters": {
+          "descriptionType": "auto",
+          "authentication": "oAuth2",
+          "resource": "sheet",
+          "operation": "update",
+          "documentId": {
+            "__rl": true,
+            "mode": "id",
+            "value": "YOUR_SPREADSHEET_ID"
+          },
+          "sheetName": {
+            "__rl": true,
+            "mode": "name",
+            "value": "Appointments"
+          },
+          "columns": {
+            "mappingMode": "defineBelow",
+            "value": {
+              "appointment_id": "={{ $fromAI('appointment_id', 'Appointment id to update', 'string') }}",
+              "date": "={{ $fromAI('date', 'Appointment date YYYY-MM-DD (existing date if unchanged)', 'string') }}",
+              "time": "={{ $fromAI('time', 'Appointment time HH:MM (existing time if unchanged)', 'string') }}",
+              "status": "={{ $fromAI('status', 'Confirmed or Cancelled', 'string') }}"
+            },
+            "matchingColumns": [
+              "appointment_id"
+            ],
+            "schema": [
+              {
+                "id": "appointment_id",
+                "displayName": "appointment_id",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "type": "string",
+                "canBeUsedToMatch": true
+              },
+              {
+                "id": "date",
+                "displayName": "date",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "type": "string",
+                "canBeUsedToMatch": true
+              },
+              {
+                "id": "time",
+                "displayName": "time",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "type": "string",
+                "canBeUsedToMatch": true
+              },
+              {
+                "id": "status",
+                "displayName": "status",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "type": "string",
+                "canBeUsedToMatch": true
+              }
+            ]
+          },
+          "options": {}
+        }
+      }
+    }
+  ],
+  "personalisation": {
+    "icon": "bot",
+    "gradient": {
+      "from": "#00ACE2",
+      "to": "#D2772B",
+      "angle": 87,
+      "fromStop": 2,
+      "toStop": 78
+    }
+  },
+  "description": "WhatsApp assistant that books, lists, reschedules and cancels doctor appointments using Google Sheets.",
+  "memory": {
+    "enabled": true,
+    "storage": "n8n",
+    "observationalMemory": {
+      "enabled": true
+    }
+  },
+  "providerTools": {},
+  "config": {
+    "webSearch": {
+      "enabled": false
+    }
+  },
+  "skills": [],
+  "integrations": [
+    {
+      "type": "n8n_chat",
+      "credentialId": ""
+    },
+    {
+      "type": "whatsapp",
+      "credentialId": ""
+    }
+  ]
+}
